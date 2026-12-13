@@ -599,6 +599,21 @@ function sincronizarRondas(rondasPrevias, draftItems) {
   return { rondas, itemsNuevos, bloqueados };
 }
 
+// Junta las cantidades de todas las rondas en una sola lista (el pedido
+// completo de la mesa). Si el mesero tocó la nota de un plato en el borrador,
+// se respeta esa nota.
+function itemsDeRondas(rondas, draftItems = []) {
+  const draftPorNombre = new Map(draftItems.map((i) => [i.nombre, i]));
+  const mapa = new Map();
+  rondas.forEach((r) => r.items.forEach((i) => {
+    const previo = mapa.get(i.nombre);
+    if (previo) { previo.qty += i.qty; return; }
+    const delDraft = draftPorNombre.get(i.nombre);
+    mapa.set(i.nombre, { ...i, ...(delDraft ? { nota: delDraft.nota ?? i.nota ?? '' } : {}) });
+  }));
+  return [...mapa.values()];
+}
+
 async function saveDraft() {
   if (state.draftItems.length === 0) return;
   setState({ saving: true });
@@ -803,27 +818,49 @@ async function sendOrder() {
   };
   try {
     let queued; let avisoBloqueo = null;
+    // Lo que se acaba de enviar (para rebajar inventario solo de lo nuevo) y
+    // el pedido completo de la mesa tras este envío.
+    let itemsParaInventario = state.draftItems;
+    let itemsFinales = state.draftItems.map((i) => ({ ...i }));
+    let rondasFinales = null;
     if (state.activeOrderId) {
-      const existente = state.pedidoExistente;
+      // Se usa el pedido en vivo de Firestore y no la copia vieja guardada al
+      // abrir la mesa: si no, al agregar una segunda tanda en la misma sesión
+      // se perdían las rondas anteriores y el pedido quedaba solo con lo nuevo.
+      const existente = state.openOrders.find((o) => o.id === state.activeOrderId) || state.pedidoExistente;
       const rondasPrevias = Array.isArray(existente?.rondas) && existente.rondas.length > 0 ? existente.rondas : (existente?.items?.length ? [{ id: 'r0', items: existente.items, comidaLista: !!existente.comidaLista, bebidaLista: !!existente.bebidaLista, comidaIniciada: existente.status !== 'pending', bebidaIniciada: existente.status !== 'pending', creadaEn: existente.createdAt || Date.now() }] : []);
       const { rondas: rondasActualizadas, itemsNuevos, bloqueados } = sincronizarRondas(rondasPrevias, state.draftItems);
       payload.rondas = itemsNuevos.length > 0 ? [...rondasActualizadas, { id: `r${Date.now()}`, items: itemsNuevos, comidaLista: false, bebidaLista: false, comidaIniciada: false, bebidaIniciada: false, creadaEn: Date.now() }] : rondasActualizadas;
+      rondasFinales = payload.rondas;
+      // El pedido (items y total) siempre es la suma de TODAS las rondas.
+      itemsFinales = itemsDeRondas(rondasFinales, state.draftItems);
+      payload.items = itemsFinales;
+      payload.total = itemsFinales.reduce((s, i) => s + i.precio * i.qty, 0);
+      itemsParaInventario = itemsNuevos;
       if (bloqueados.length > 0) avisoBloqueo = `⚠️ ${bloqueados.join(', ')} ya se está preparando — no se pudo quitar desde acá, avisale directo a cocina/bebidas si hace falta cambiarlo.`;
       ({ queued } = await writeAndContinue(setDoc(doc(db, 'orders', state.activeOrderId), payload, { merge: true })));
     } else {
       payload.rondas = [{ id: `r${Date.now()}`, items: state.draftItems, comidaLista: false, bebidaLista: false, comidaIniciada: false, bebidaIniciada: false, creadaEn: Date.now() }];
+      rondasFinales = payload.rondas;
       const newRef = doc(collection(db, 'orders'));
       setState({ activeOrderId: newRef.id });
       ({ queued } = await writeAndContinue(setDoc(newRef, { ...payload, createdAt: serverTimestamp() })));
     }
 
     // Rebajar inventario (se ejecuta en paralelo, no bloquea la creación del pedido)
-    const inventoryResult = await deductInventory(state.draftItems);
-    if (!inventoryResult.success) {
-      console.warn('Advertencia de inventario:', inventoryResult.message);
+    // (solo lo que se agregó en este envío, no todo el pedido de la mesa)
+    if (itemsParaInventario.length > 0) {
+      const inventoryResult = await deductInventory(itemsParaInventario);
+      if (!inventoryResult.success) {
+        console.warn('Advertencia de inventario:', inventoryResult.message);
+      }
     }
 
-    setState({ saving: false, cartOpen: true, draftItems: [], toast: avisoBloqueo || (queued ? 'Sin conexión — se enviará solo cuando vuelva la señal' : 'Pedido enviado a cocina') });
+    // El borrador queda con el pedido completo de la mesa (no vacío), y se
+    // refresca la copia local del pedido: así la siguiente tanda se compara
+    // contra lo que ya se envió y no borra nada.
+    const pedidoActualizado = { id: state.activeOrderId, items: itemsFinales, rondas: rondasFinales, status: 'pending', notes: payload.notes };
+    setState({ saving: false, cartOpen: true, draftItems: itemsFinales.map((i) => ({ ...i })), pedidoExistente: pedidoActualizado, toast: avisoBloqueo || (queued ? 'Sin conexión — se enviará solo cuando vuelva la señal' : 'Pedido enviado a cocina') });
     setTimeout(() => { setState({ toast: null }); }, avisoBloqueo ? 4500 : (queued ? 3200 : 2200));
   } catch (err) {
     setState({ saving: false, toast: 'Error: ' + err.message });
