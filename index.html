@@ -242,7 +242,14 @@ const firebaseConfig = {
   measurementId: 'G-QWEN1MWXXZ',
 };
 const app = initializeApp(firebaseConfig);
-const db = initializeFirestore(app, {localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })}, 'default');
+// experimentalAutoDetectLongPolling: con mala señal o WiFi inestable (común en
+// celulares/iPhone) la conexión en tiempo real se puede quedar "colgada" y la
+// lista de mesas deja de actualizarse. Con esto Firestore cambia solo a un modo
+// de conexión más estable.
+const db = initializeFirestore(app, {
+  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+  experimentalAutoDetectLongPolling: true,
+}, 'default');
 
 async function writeAndContinue(promise) {
   if (navigator.onLine) { await promise; return { queued: false }; }
@@ -343,10 +350,24 @@ onSnapshot(doc(db, 'Config', 'categoryOrder'), (snap) => {
   (state.paying ? setStateQuiet : setState)({ categoryOrder });
 }, (err) => console.error('categoryOrder listener:', err));
 
-onSnapshot(query(collection(db, 'orders'), where('mesaAbierta', '==', true)), (snap) => {
-  const openOrders = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  (state.paying ? setStateQuiet : setState)({ openOrders });
-}, (err) => console.error('orders listener:', err));
+// Escucha las mesas abiertas. Se vuelve a suscribir cuando la app regresa de
+// segundo plano, cuando vuelve la señal, o si el listener da error, para que
+// el celular no se quede con una lista vieja o incompleta mientras el admin
+// (que sí está conectado) ve las órdenes.
+let unsubOpenOrders = null;
+function suscribirOpenOrders() {
+  if (unsubOpenOrders) { try { unsubOpenOrders(); } catch (e) { /* ya cerrado */ } }
+  unsubOpenOrders = onSnapshot(query(collection(db, 'orders'), where('mesaAbierta', '==', true)), (snap) => {
+    const openOrders = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    (state.paying ? setStateQuiet : setState)({ openOrders });
+  }, (err) => {
+    console.error('orders listener:', err);
+    setTimeout(suscribirOpenOrders, 5000);
+  });
+}
+suscribirOpenOrders();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') suscribirOpenOrders(); });
+window.addEventListener('online', suscribirOpenOrders);
 
 function findOpenOrder(mesa) { return state.openOrders.find((o) => o.mesa === mesa) || null; }
 function groupedMenu(items = state.menuItems) {
