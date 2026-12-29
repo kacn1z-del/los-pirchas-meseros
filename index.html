@@ -848,18 +848,35 @@ async function sendOrder() {
       // Se usa el pedido en vivo de Firestore y no la copia vieja guardada al
       // abrir la mesa: si no, al agregar una segunda tanda en la misma sesión
       // se perdían las rondas anteriores y el pedido quedaba solo con lo nuevo.
-      const existente = state.openOrders.find((o) => o.id === state.activeOrderId) || state.pedidoExistente;
-      const rondasPrevias = Array.isArray(existente?.rondas) && existente.rondas.length > 0 ? existente.rondas : (existente?.items?.length ? [{ id: 'r0', items: existente.items, comidaLista: !!existente.comidaLista, bebidaLista: !!existente.bebidaLista, comidaIniciada: existente.status !== 'pending', bebidaIniciada: existente.status !== 'pending', creadaEn: existente.createdAt || Date.now() }] : []);
-      const { rondas: rondasActualizadas, itemsNuevos, bloqueados } = sincronizarRondas(rondasPrevias, state.draftItems);
-      payload.rondas = itemsNuevos.length > 0 ? [...rondasActualizadas, { id: `r${Date.now()}`, items: itemsNuevos, comidaLista: false, bebidaLista: false, comidaIniciada: false, bebidaIniciada: false, creadaEn: Date.now() }] : rondasActualizadas;
-      rondasFinales = payload.rondas;
-      // El pedido (items y total) siempre es la suma de TODAS las rondas.
-      itemsFinales = itemsDeRondas(rondasFinales, state.draftItems);
-      payload.items = itemsFinales;
-      payload.total = itemsFinales.reduce((s, i) => s + i.precio * i.qty, 0);
-      itemsParaInventario = itemsNuevos;
-      if (bloqueados.length > 0) avisoBloqueo = `⚠️ ${bloqueados.join(', ')} ya se está preparando — no se pudo quitar desde acá, avisale directo a cocina/bebidas si hace falta cambiarlo.`;
-      ({ queued } = await writeAndContinue(setDoc(doc(db, 'orders', state.activeOrderId), payload, { merge: true })));
+      const local = state.openOrders.find((o) => o.id === state.activeOrderId) || state.pedidoExistente;
+      // Arma el pedido a partir de "existente" y devuelve lo que hay que guardar.
+      const armar = (existente) => {
+        const rondasPrevias = Array.isArray(existente?.rondas) && existente.rondas.length > 0 ? existente.rondas : (existente?.items?.length ? [{ id: 'r0', items: existente.items, comidaLista: !!existente.comidaLista, bebidaLista: !!existente.bebidaLista, comidaIniciada: existente.status !== 'pending', bebidaIniciada: existente.status !== 'pending', creadaEn: existente.createdAt || Date.now() }] : []);
+        const { rondas: rondasActualizadas, itemsNuevos, bloqueados } = sincronizarRondas(rondasPrevias, state.draftItems);
+        payload.rondas = itemsNuevos.length > 0 ? [...rondasActualizadas, { id: `r${Date.now()}`, items: itemsNuevos, comidaLista: false, bebidaLista: false, comidaIniciada: false, bebidaIniciada: false, creadaEn: Date.now() }] : rondasActualizadas;
+        rondasFinales = payload.rondas;
+        // El pedido (items y total) siempre es la suma de TODAS las rondas.
+        itemsFinales = itemsDeRondas(rondasFinales, state.draftItems);
+        payload.items = itemsFinales;
+        payload.total = itemsFinales.reduce((s, i) => s + i.precio * i.qty, 0);
+        itemsParaInventario = itemsNuevos;
+        avisoBloqueo = bloqueados.length > 0 ? `⚠️ ${bloqueados.join(', ')} ya se está preparando — no se pudo quitar desde acá, avisale directo a cocina/bebidas si hace falta cambiarlo.` : null;
+      };
+      const orderRef = doc(db, 'orders', state.activeOrderId);
+      if (navigator.onLine) {
+        // Se lee el pedido del servidor en el mismo paso en que se guarda: así
+        // no se borra lo que cocina o bebidas marcaron un segundo antes.
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(orderRef);
+          if (!snap.exists()) throw new Error('Este pedido ya no existe');
+          armar({ id: snap.id, ...snap.data() });
+          tx.set(orderRef, payload, { merge: true });
+        });
+        queued = false;
+      } else {
+        armar(local);
+        ({ queued } = await writeAndContinue(setDoc(orderRef, payload, { merge: true })));
+      }
     } else {
       payload.rondas = [{ id: `r${Date.now()}`, items: state.draftItems, comidaLista: false, bebidaLista: false, comidaIniciada: false, bebidaIniciada: false, creadaEn: Date.now() }];
       rondasFinales = payload.rondas;
