@@ -866,13 +866,21 @@ async function sendOrder() {
       if (navigator.onLine) {
         // Se lee el pedido del servidor en el mismo paso en que se guarda: así
         // no se borra lo que cocina o bebidas marcaron un segundo antes.
-        await runTransaction(db, async (tx) => {
-          const snap = await tx.get(orderRef);
-          if (!snap.exists()) throw new Error('Este pedido ya no existe');
-          armar({ id: snap.id, ...snap.data() });
-          tx.set(orderRef, payload, { merge: true });
-        });
-        queued = false;
+        try {
+          await runTransaction(db, async (tx) => {
+            const snap = await tx.get(orderRef);
+            if (!snap.exists()) throw new Error('Este pedido ya no existe');
+            armar({ id: snap.id, ...snap.data() });
+            tx.set(orderRef, payload, { merge: true });
+          });
+          queued = false;
+        } catch (err) {
+          // El servidor no deja leer (cuota agotada o mala señal): se envía a
+          // partir de la copia local, para no detener el servicio.
+          if (!['resource-exhausted', 'unavailable', 'deadline-exceeded'].includes(err.code)) throw err;
+          armar(local);
+          ({ queued } = await writeAndContinue(setDoc(orderRef, payload, { merge: true })));
+        }
       } else {
         armar(local);
         ({ queued } = await writeAndContinue(setDoc(orderRef, payload, { merge: true })));
